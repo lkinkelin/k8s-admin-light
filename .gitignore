@@ -1,0 +1,2 @@
+control-plane/generated/
+tests/e2e/fixtures/kind/generated/

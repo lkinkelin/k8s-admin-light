@@ -1,0 +1,25 @@
+# Groupes des deux personas, tels que transmis par l'authentification (OIDC, certificats…).
+# Les mêmes noms sont écrits dans la config d'autorisation du control plane
+# (control-plane/authz-config.tmpl.yaml) : les changer des deux côtés.
+groups:
+  adminLight: ADMIN_LIGHT
+  fullAdmin: FULL_ADMIN
+
+# Label qui désigne un objet ou un namespace comme appartenant à la plateforme.
+# Posé au provisioning sur les composants infra, et par ce chart sur ses propres objets.
+# Doit avoir un préfixe de domaine : les labels, annotations et taints de nœud sous ce
+# préfixe (ici platform.example.com/*) sont réservés à la plateforme.
+platformLabel: platform.example.com/managed
+
+# Namespaces plateforme : intouchables pour l'ADMIN_LIGHT et les opérateurs produit.
+# Lus par les VAP (ConfigMap kube-system/admin-light-platform). La config d'autorisation
+# du control plane en a une copie (Secrets plateforme) : les garder identiques.
+# Liste d'exemple (banc de test kind).
+platformNamespaces:
+- kube-system
+- kube-public
+- kube-node-lease
+- local-path-storage
+- monitoring
+- calico-system
+- platform-ingress

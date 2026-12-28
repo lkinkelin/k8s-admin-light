@@ -1,0 +1,128 @@
+# Admin Light sur un cluster géré par Cluster API : KubeadmControlPlane (API v1beta2).
+# Même chose que tests/e2e/fixtures/kind/cluster.tmpl.yaml : l'API server démarre avec --authorization-config
+# (la liste noire), et le serveur « toujours non » tourne en pod statique sur chaque nœud
+# du control plane. Ce qui est propre à Admin Light est marqué « Admin Light » ; le reste
+# (version, replicas, machineTemplate…) est à adapter.
+#
+# Prérequis, dans le cluster de management, même namespace que ce manifest :
+# le Secret admin-light-control-plane, avec les fichiers générés par control-plane/generate.sh
+# (commande à lancer depuis la racine du dépôt).
+#
+#   kubectl create secret generic admin-light-control-plane -n default \
+#     --from-file=control-plane/generated/authz-config.yaml \
+#     --from-file=control-plane/generated/webhook-kubeconfig-admin-light-platform-secrets.yaml \
+#     --from-file=control-plane/generated/webhook-kubeconfig-admin-light-nodes-proxy.yaml \
+#     --from-file=control-plane/generated/webhook-kubeconfig-admin-light-policies.yaml \
+#     --from-file=control-plane/generated/ca.crt \
+#     --from-file=control-plane/generated/server.crt \
+#     --from-file=control-plane/generated/server.key
+#   kubectl label secret admin-light-control-plane -n default clusterctl.cluster.x-k8s.io/move=
+#
+# Modifier la liste noire : mettre à jour le Secret ne suffit pas, le KubeadmControlPlane ne
+# surveille pas son contenu (seuls les nœuds créés ensuite l'auraient). Déclencher ensuite un
+# rollout du control plane, en mettant la date du jour dans spec.rollout.after.
+apiVersion: controlplane.cluster.x-k8s.io/v1beta2
+kind: KubeadmControlPlane
+metadata:
+  name: admin-light-control-plane
+  namespace: default
+spec:
+  version: v1.37.0
+  replicas: 3
+  machineTemplate:
+    spec:
+      infrastructureRef:              # MachineTemplate du provider (vSphere, Metal3…)
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: VSphereMachineTemplate
+        name: admin-light-control-plane
+  kubeadmConfigSpec:
+    clusterConfiguration:
+      apiServer:
+        # Admin Light : la liste noire d'autorisation.
+        extraArgs:
+        - name: authorization-config
+          value: /etc/kubernetes/admin-light/authz-config.yaml
+        extraVolumes:
+        - name: admin-light
+          hostPath: /etc/kubernetes/admin-light
+          mountPath: /etc/kubernetes/admin-light
+          readOnly: true
+          pathType: Directory
+    # Admin Light : fichiers posés sur chaque nœud du control plane, avant kubeadm.
+    files:
+    - path: /etc/kubernetes/admin-light/authz-config.yaml
+      permissions: "0644"
+      contentFrom:
+        secret: {name: admin-light-control-plane, key: authz-config.yaml}
+    - path: /etc/kubernetes/admin-light/webhook-kubeconfig-admin-light-platform-secrets.yaml
+      permissions: "0644"
+      contentFrom:
+        secret: {name: admin-light-control-plane, key: webhook-kubeconfig-admin-light-platform-secrets.yaml}
+    - path: /etc/kubernetes/admin-light/webhook-kubeconfig-admin-light-nodes-proxy.yaml
+      permissions: "0644"
+      contentFrom:
+        secret: {name: admin-light-control-plane, key: webhook-kubeconfig-admin-light-nodes-proxy.yaml}
+    - path: /etc/kubernetes/admin-light/webhook-kubeconfig-admin-light-policies.yaml
+      permissions: "0644"
+      contentFrom:
+        secret: {name: admin-light-control-plane, key: webhook-kubeconfig-admin-light-policies.yaml}
+    - path: /etc/kubernetes/admin-light/ca.crt
+      permissions: "0644"
+      contentFrom:
+        secret: {name: admin-light-control-plane, key: ca.crt}
+    - path: /etc/kubernetes/admin-light/server.crt
+      permissions: "0644"
+      contentFrom:
+        secret: {name: admin-light-control-plane, key: server.crt}
+    - path: /etc/kubernetes/admin-light/server.key
+      permissions: "0600"
+      contentFrom:
+        secret: {name: admin-light-control-plane, key: server.key}
+    # Le serveur « toujours non » (même pod que control-plane/denylist-server.yaml, image tirée d'un
+    # registre). Déposé à côté, puis installé après kubeadm (voir postKubeadmCommands).
+    - path: /etc/kubernetes/admin-light/denylist-server.yaml
+      permissions: "0644"
+      content: |
+        apiVersion: v1
+        kind: Pod
+        metadata:
+          name: admin-light-denylist
+          namespace: kube-system
+          labels:
+            app: admin-light-denylist
+            platform.example.com/managed: "true"
+        spec:
+          hostNetwork: true
+          priorityClassName: system-node-critical
+          containers:
+          - name: server
+            image: registry.example.com/admin-light-denylist:0.1.0
+            env:
+            - {name: LISTEN_ADDR, value: "127.0.0.1:9443"}
+            - {name: TLS_CERT, value: /etc/kubernetes/admin-light/server.crt}
+            - {name: TLS_KEY, value: /etc/kubernetes/admin-light/server.key}
+            readinessProbe:
+              httpGet: {scheme: HTTPS, host: 127.0.0.1, port: 9443, path: /healthz}
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 65534
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities: {drop: [ALL]}
+            volumeMounts:
+            - name: admin-light
+              mountPath: /etc/kubernetes/admin-light
+              readOnly: true
+          volumes:
+          - name: admin-light
+            hostPath:
+              path: /etc/kubernetes/admin-light
+              type: Directory
+    # Admin Light, après kubeadm :
+    #   - la clé TLS appartient à l'utilisateur du serveur (65534) ;
+    #   - le pod statique est installé maintenant et pas avant : kubeadm refuse de démarrer
+    #     si /etc/kubernetes/manifests n'est pas vide. En attendant le serveur, les requêtes
+    #     visées par la liste noire sont refusées (failurePolicy: Deny), les autres passent.
+    postKubeadmCommands:
+    - chown 65534:65534 /etc/kubernetes/admin-light/server.key
+    - install -m 0600 /etc/kubernetes/admin-light/denylist-server.yaml /etc/kubernetes/manifests/admin-light-denylist.yaml

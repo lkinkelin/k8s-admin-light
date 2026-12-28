@@ -1,0 +1,59 @@
+# RBAC des deux personas.
+#
+# FULL_ADMIN  -> cluster-admin.
+# ADMIN_LIGHT -> tous les verbes "classiques" sur toutes les ressources, partout.
+#   Les verbes spéciaux sont exclus de fait : impersonate, escalate, bind, approve.
+#   Conséquence : le RBAC refuse de lui-même tout binding vers un rôle plus puissant
+#   (ex. cluster-admin), et toute création de rôle contenant ces verbes.
+#   Les restrictions fines sont portées par les ValidatingAdmissionPolicies (policies-*.yaml).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: full-admin
+  labels:
+    {{ .Values.platformLabel }}: "true"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: Group
+  name: {{ .Values.groups.fullAdmin }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: admin-light
+  labels:
+    {{ .Values.platformLabel }}: "true"
+rules:
+- apiGroups: ["*"]
+  resources: ["*"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"]
+- nonResourceURLs: ["*"]
+  verbs: ["get"]
+# Permet de déléguer les rôles intégrés admin/edit/view dans ses namespaces
+# (admin et edit contiennent "impersonate" sur les ServiceAccounts, que l'ADMIN_LIGHT n'a pas).
+# Uniquement par RoleBinding hors namespaces plateforme : les ClusterRoleBindings
+# vers admin/edit sont refusés par la policy admin-light-bindings (sinon impersonation
+# des ServiceAccounts de kube-system = escalade).
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["clusterroles"]
+  resourceNames: ["admin", "edit", "view"]
+  verbs: ["bind"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: admin-light
+  labels:
+    {{ .Values.platformLabel }}: "true"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: admin-light
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: Group
+  name: {{ .Values.groups.adminLight }}

@@ -1,0 +1,104 @@
+# Configuration d'autorisation de l'API server.
+# GÉNÉRÉE par control-plane/generate.sh : ne pas éditer le fichier dans generated/, éditer ce modèle.
+#
+# Les trois webhooks ont la même config, répétée (pas d'ancres YAML :
+# le chargement strict de l'API server refuse les clés redéfinies).
+#
+# Chaîne : Node -> listes noires admin-light -> RBAC.
+# Chaque liste noire est un webhook qui répond TOUJOURS « refusé » (denylist-server, en Go).
+# Chaque webhook a son kubeconfig, qui pointe vers https://127.0.0.1:9443/deny/<nom du webhook> :
+# le serveur peut ainsi nommer la règle dans son message, sans rien décider lui-même.
+# Toute la logique est dans les matchConditions (CEL) : le webhook n'est appelé que si
+# TOUTES les conditions de son bloc sont vraies. Sinon, il ne se prononce pas et la
+# requête passe au RBAC (puis aux ValidatingAdmissionPolicies).
+# Ces webhooks ne disent jamais « oui » : ils ne peuvent pas contourner le RBAC.
+# Le groupe system:masters est autorisé par Kubernetes avant toute la chaîne.
+#
+# ${PLATFORM_NAMESPACES} est remplacé par la liste de la ConfigMap
+# kube-system/admin-light-platform (values.yaml du chart : platformNamespaces) : une seule source de vérité.
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthorizationConfiguration
+authorizers:
+- type: Node
+  name: node
+
+# Lecture des Secrets plateforme (humains ADMIN_LIGHT).
+# Inclut les listes/watch tous namespaces confondus (kubectl get secrets -A), qui renverraient
+# aussi les Secrets plateforme.
+# Les ServiceAccounts des opérateurs ne sont PAS visés : beaucoup d'opérateurs surveillent
+# les Secrets de tout le cluster (voir README.md, « Questions ouvertes »).
+- type: Webhook
+  name: admin-light-platform-secrets
+  webhook:
+    timeout: 3s
+    subjectAccessReviewVersion: v1
+    matchConditionSubjectAccessReviewVersion: v1
+    failurePolicy: Deny
+    authorizedTTL: 10s
+    unauthorizedTTL: 10s
+    connectionInfo:
+      type: KubeConfigFile
+      kubeConfigFile: /etc/kubernetes/admin-light/webhook-kubeconfig-admin-light-platform-secrets.yaml
+    matchConditions:
+    - expression: "'ADMIN_LIGHT' in request.groups"
+    - expression: >-
+        has(request.resourceAttributes) && has(request.resourceAttributes.resource) &&
+        request.resourceAttributes.resource == 'secrets' &&
+        (!has(request.resourceAttributes.group) || request.resourceAttributes.group == '')
+    - expression: >-
+        !has(request.resourceAttributes.namespace) || request.resourceAttributes.namespace == '' ||
+        request.resourceAttributes.namespace in ${PLATFORM_NAMESPACES}
+
+# nodes/proxy = API du kubelet = exec dans n'importe quel pod du nœud.
+# Humains ADMIN_LIGHT et ServiceAccounts des namespaces produit.
+- type: Webhook
+  name: admin-light-nodes-proxy
+  webhook:
+    timeout: 3s
+    subjectAccessReviewVersion: v1
+    matchConditionSubjectAccessReviewVersion: v1
+    failurePolicy: Deny
+    authorizedTTL: 10s
+    unauthorizedTTL: 10s
+    connectionInfo:
+      type: KubeConfigFile
+      kubeConfigFile: /etc/kubernetes/admin-light/webhook-kubeconfig-admin-light-nodes-proxy.yaml
+    matchConditions:
+    - expression: >-
+        'ADMIN_LIGHT' in request.groups ||
+        (request.user.startsWith('system:serviceaccount:') &&
+         !(request.user.split(':')[2] in ${PLATFORM_NAMESPACES}))
+    - expression: >-
+        has(request.resourceAttributes) && has(request.resourceAttributes.resource) &&
+        request.resourceAttributes.resource == 'nodes'
+    - expression: "has(request.resourceAttributes.subresource) && request.resourceAttributes.subresource == 'proxy'"
+
+# Les garde-fous eux-mêmes (objets de policy, exemptés d'admission).
+# Écriture interdite ; lecture autorisée.
+- type: Webhook
+  name: admin-light-policies
+  webhook:
+    timeout: 3s
+    subjectAccessReviewVersion: v1
+    matchConditionSubjectAccessReviewVersion: v1
+    failurePolicy: Deny
+    authorizedTTL: 10s
+    unauthorizedTTL: 10s
+    connectionInfo:
+      type: KubeConfigFile
+      kubeConfigFile: /etc/kubernetes/admin-light/webhook-kubeconfig-admin-light-policies.yaml
+    matchConditions:
+    - expression: >-
+        'ADMIN_LIGHT' in request.groups ||
+        (request.user.startsWith('system:serviceaccount:') &&
+         !(request.user.split(':')[2] in ${PLATFORM_NAMESPACES}))
+    - expression: >-
+        has(request.resourceAttributes) && has(request.resourceAttributes.group) &&
+        has(request.resourceAttributes.resource) &&
+        request.resourceAttributes.group == 'admissionregistration.k8s.io' &&
+        request.resourceAttributes.resource in ['validatingadmissionpolicies', 'validatingadmissionpolicybindings',
+                                                'mutatingadmissionpolicies', 'mutatingadmissionpolicybindings']
+    - expression: "has(request.resourceAttributes.verb) && !(request.resourceAttributes.verb in ['get', 'list', 'watch'])"
+
+- type: RBAC
+  name: rbac

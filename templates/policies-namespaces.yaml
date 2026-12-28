@@ -1,0 +1,244 @@
+# Policies liées aux namespaces : protection des namespaces plateforme, Pod Security, pods.
+#
+# Qui est contraint ("constrained") ?
+#   - le groupe ADMIN_LIGHT ;
+#   - les ServiceAccounts des namespaces non plateforme (opérateurs des équipes produit),
+#     pour empêcher l'escalade indirecte via un ServiceAccount.
+# Les composants système (kubelet, controller-manager, SAs des namespaces plateforme)
+# et FULL_ADMIN ne sont pas contraints.
+#
+# Paramètre commun : ConfigMap kube-system/admin-light-platform (liste des namespaces plateforme).
+
+# ---------------------------------------------------------------------------
+# 1. Aucune écriture dans les namespaces plateforme (y compris exec, port-forward,
+#    attach, création de tokens de ServiceAccount, ephemeral containers…).
+#    Exception : l'éviction de pods, nécessaire au drain des nœuds.
+# ---------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: admin-light-platform-namespaces-content
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["*"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE", "DELETE", "CONNECT"]
+      resources: ["*/*"]   # "*/*" = toutes les ressources ET sous-ressources
+      scope: Namespaced
+    excludeResourceRules:
+    - apiGroups: [""]
+      apiVersions: ["*"]
+      operations: ["CREATE"]
+      resources: ["pods/eviction"]
+  matchConditions:
+  - name: candidate
+    expression: "'{{ .Values.groups.adminLight }}' in request.userInfo.groups || request.userInfo.username.startsWith('system:serviceaccount:')"
+  variables:
+  - name: platformNamespaces
+    expression: "params.data.namespaces.split(' ')"
+  - name: constrained
+    expression: >-
+      '{{ .Values.groups.adminLight }}' in request.userInfo.groups ||
+      (request.userInfo.username.startsWith('system:serviceaccount:') &&
+       !(request.userInfo.username.split(':')[2] in variables.platformNamespaces))
+  validations:
+  - expression: "!variables.constrained || !(request.namespace in variables.platformNamespaces)"
+    messageExpression: "'[admin-light] le namespace ' + request.namespace + ' est réservé à la plateforme ({{ .Values.groups.fullAdmin }})'"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: admin-light-platform-namespaces-content
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  policyName: admin-light-platform-namespaces-content
+  validationActions: [Deny]
+  paramRef:
+    name: admin-light-platform
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+---
+# ---------------------------------------------------------------------------
+# 2. Objets Namespace : pas de modification/suppression des namespaces plateforme,
+#    pas de pose du label plateforme, pas d'assouplissement de Pod Security.
+#    Durcir (restricted) est autorisé, revenir à baseline aussi. privileged = digue (FULL_ADMIN).
+#
+#    À TRANCHER : pas sûr qu'on applique la partie Pod Security (3e validation
+#    ci-dessous, et la MAP de la section 3). Dans beaucoup de cas, les équipes produit
+#    auront besoin d'exec en privileged, ce que baseline interdit.
+# ---------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: admin-light-namespaces
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      # status et finalize permettent aussi de modifier les labels du namespace.
+      resources: ["namespaces", "namespaces/status", "namespaces/finalize"]
+  matchConditions:
+  - name: candidate
+    expression: "'{{ .Values.groups.adminLight }}' in request.userInfo.groups || request.userInfo.username.startsWith('system:serviceaccount:')"
+  variables:
+  - name: platformNamespaces
+    expression: "params.data.namespaces.split(' ')"
+  - name: constrained
+    expression: >-
+      '{{ .Values.groups.adminLight }}' in request.userInfo.groups ||
+      (request.userInfo.username.startsWith('system:serviceaccount:') &&
+       !(request.userInfo.username.split(':')[2] in variables.platformNamespaces))
+  - name: newPS
+    expression: "object.metadata.?labels[?'pod-security.kubernetes.io/enforce'].orValue('')"
+  - name: oldPS
+    expression: "request.operation == 'UPDATE' ? oldObject.metadata.?labels[?'pod-security.kubernetes.io/enforce'].orValue('') : ''"
+  validations:
+  - expression: "!variables.constrained || !(request.name in variables.platformNamespaces)"
+    messageExpression: "'[admin-light] le namespace ' + request.name + ' est réservé à la plateforme ({{ .Values.groups.fullAdmin }})'"
+    reason: Forbidden
+  - expression: >-
+      !variables.constrained || request.operation == 'DELETE' ||
+      object.metadata.?labels[?'{{ .Values.platformLabel }}'].orValue('') != 'true'
+    message: "[admin-light] le label {{ .Values.platformLabel }} est réservé à la plateforme ({{ .Values.groups.fullAdmin }})"
+    reason: Forbidden
+  - expression: >-
+      !variables.constrained || request.operation == 'DELETE' ||
+      variables.newPS == variables.oldPS || variables.newPS in ['baseline', 'restricted']
+    messageExpression: "'[admin-light] niveau Pod Security \"' + variables.newPS + '\" interdit : seuls baseline et restricted sont autorisés (privileged = exception {{ .Values.groups.fullAdmin }})'"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: admin-light-namespaces
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  policyName: admin-light-namespaces
+  validationActions: [Deny]
+  paramRef:
+    name: admin-light-platform
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+---
+# ---------------------------------------------------------------------------
+# 3. Pod Security baseline par défaut : tout nouveau namespace sans niveau explicite
+#    reçoit pod-security.kubernetes.io/enforce=baseline.
+#    Alternative équivalente côté API server : AdmissionConfiguration PodSecurity (defaults).
+#
+#    À TRANCHER : pas sûr qu'on applique cette MAP. Dans beaucoup de cas, les équipes
+#    produit auront besoin d'exec en privileged, ce que baseline interdit.
+# ---------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: admin-light-pod-security-default
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["*"]
+      operations: ["CREATE"]
+      resources: ["namespaces"]
+  matchConditions:
+  - name: no-explicit-level
+    expression: "!has(object.metadata.labels) || !('pod-security.kubernetes.io/enforce' in object.metadata.labels)"
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      expression: >-
+        Object{
+          metadata: Object.metadata{
+            labels: {"pod-security.kubernetes.io/enforce": "baseline"}
+          }
+        }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: admin-light-pod-security-default
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  policyName: admin-light-pod-security-default
+---
+# ---------------------------------------------------------------------------
+# 4. Pods des namespaces produit : pas d'accès aux nœuds du control plane.
+#    S'applique à tous les créateurs (y compris les controllers système qui créent
+#    les pods des Deployments/DaemonSets), sauf FULL_ADMIN.
+#    - pas de toleration du taint control-plane (ni de toleration "tout") ;
+#    - pas de spec.nodeName à la création (contournerait le scheduler et les taints).
+# ---------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: admin-light-pods-control-plane
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: not-full-admin
+    expression: "!('{{ .Values.groups.fullAdmin }}' in request.userInfo.groups) && !('system:masters' in request.userInfo.groups)"
+  variables:
+  - name: platformNamespaces
+    expression: "params.data.namespaces.split(' ')"
+  - name: productNamespace
+    expression: "!(request.namespace in variables.platformNamespaces)"
+  validations:
+  - expression: >-
+      !variables.productNamespace ||
+      object.spec.?tolerations.orValue([]).all(t,
+        t.?key.orValue('') != 'node-role.kubernetes.io/control-plane' &&
+        !(t.?key.orValue('') == '' && t.?operator.orValue('Equal') == 'Exists'))
+    message: "[admin-light] les pods des namespaces produit ne peuvent pas tolérer le taint du control plane (ni tous les taints)"
+    reason: Forbidden
+  - expression: >-
+      !variables.productNamespace || request.operation != 'CREATE' ||
+      object.spec.?nodeName.orValue('') == ''
+    message: "[admin-light] spec.nodeName est interdit à la création dans les namespaces produit (passer par le scheduler)"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: admin-light-pods-control-plane
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  policyName: admin-light-pods-control-plane
+  validationActions: [Deny]
+  paramRef:
+    name: admin-light-platform
+    namespace: kube-system
+    parameterNotFoundAction: Deny

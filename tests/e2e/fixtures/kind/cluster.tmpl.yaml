@@ -1,0 +1,36 @@
+# Cluster kind du banc de test : 1 control plane + 2 workers, + configuration d'autorisation de l'API server.
+# Modèle : tests/e2e/test.sh produit tests/e2e/fixtures/kind/generated/cluster.yaml (chemins absolus).
+#
+# Équivalent Cluster API : cluster-provisioners-examples/cluster-api/kubeadmcontrolplane.yaml.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: admin-light
+nodes:
+- role: control-plane
+  image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+  extraMounts:
+  # Config d'autorisation, kubeconfigs des webhooks, certificats.
+  - hostPath: __AUTHZ_DIR__
+    containerPath: /etc/kubernetes/admin-light
+    readOnly: true
+  # Le serveur « toujours non » en pod statique.
+  - hostPath: __AUTHZ_DIR__/denylist-server.yaml
+    containerPath: /etc/kubernetes/manifests/admin-light-denylist.yaml
+    readOnly: true
+  kubeadmConfigPatches:
+  - |
+    kind: ClusterConfiguration
+    apiServer:
+      extraArgs:
+      - name: authorization-config
+        value: /etc/kubernetes/admin-light/authz-config.yaml
+      extraVolumes:
+      - name: admin-light
+        hostPath: /etc/kubernetes/admin-light
+        mountPath: /etc/kubernetes/admin-light
+        readOnly: true
+        pathType: Directory
+- role: worker
+  image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+- role: worker
+  image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5

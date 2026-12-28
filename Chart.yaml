@@ -1,0 +1,11 @@
+apiVersion: v2
+name: admin-light
+description: >-
+  Offre Kubernetes Admin Light : l'équipe produit (ADMIN_LIGHT) a presque tous les droits,
+  sauf ce qui est réservé à la plateforme (FULL_ADMIN). Ce chart installe la partie
+  « dans le cluster » : RBAC, liste des namespaces plateforme, ValidatingAdmissionPolicies
+  et MutatingAdmissionPolicy. La partie control plane (liste noire d'autorisation) est
+  dans control-plane/ et se pose avec l'outil de provisioning (voir cluster-provisioners-examples/).
+type: application
+version: 0.1.0
+kubeVersion: ">=1.36.0-0"

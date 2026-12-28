@@ -1,0 +1,8 @@
+# Seuls Chart.yaml, values.yaml, templates/ et LICENSE font partie du chart.
+.git/
+.gitignore
+*.md
+control-plane/
+cluster-provisioners-examples/
+tests/
+Makefile

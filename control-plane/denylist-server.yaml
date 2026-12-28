@@ -1,0 +1,40 @@
+# Pod statique (lancé par le kubelet du control plane, hors API) : serveur « toujours non » (Go).
+# hostNetwork + écoute sur 127.0.0.1 : seul l'API server du même nœud peut le joindre.
+# Image construite localement (control-plane/denylist-server/) et chargée dans kind (kind load) :
+# imagePullPolicy Never, le kubelet attend que l'image soit présente.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: admin-light-denylist
+  namespace: kube-system
+  labels:
+    app: admin-light-denylist
+    platform.example.com/managed: "true"
+spec:
+  hostNetwork: true
+  priorityClassName: system-node-critical
+  containers:
+  - name: server
+    image: admin-light-denylist:dev
+    imagePullPolicy: Never
+    env:
+    - {name: LISTEN_ADDR, value: "127.0.0.1:9443"}
+    - {name: TLS_CERT, value: /etc/kubernetes/admin-light/server.crt}
+    - {name: TLS_KEY, value: /etc/kubernetes/admin-light/server.key}
+    readinessProbe:
+      httpGet: {scheme: HTTPS, host: 127.0.0.1, port: 9443, path: /healthz}
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65534
+      readOnlyRootFilesystem: true
+      allowPrivilegeEscalation: false
+      capabilities: {drop: [ALL]}
+    volumeMounts:
+    - name: admin-light
+      mountPath: /etc/kubernetes/admin-light
+      readOnly: true
+  volumes:
+  - name: admin-light
+    hostPath:
+      path: /etc/kubernetes/admin-light
+      type: Directory

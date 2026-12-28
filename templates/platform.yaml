@@ -1,0 +1,17 @@
+# Configuration plateforme (FULL_ADMIN).
+#
+# Liste des namespaces plateforme (values.yaml : platformNamespaces), lue par toutes les
+# ValidatingAdmissionPolicies (paramRef).
+# Les namespaces plateforme portent aussi le label plateforme (values.yaml : platformLabel),
+# utilisé par les namespaceSelector des webhooks (cf. policies-cluster.yaml).
+# Ce label est posé au provisioning, pas par ce chart.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: admin-light-platform
+  namespace: kube-system
+  labels:
+    {{ .Values.platformLabel }}: "true"
+data:
+  # Séparés par des espaces.
+  namespaces: {{ join " " .Values.platformNamespaces | quote }}

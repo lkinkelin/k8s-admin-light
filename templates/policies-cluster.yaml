@@ -1,0 +1,490 @@
+# Policies sur les ressources cluster-scoped et transverses.
+# Mêmes sujets contraints que policies-namespaces.yaml (ADMIN_LIGHT + SAs des namespaces produit).
+
+# ---------------------------------------------------------------------------
+# 5. Objets plateforme : intouchables, quel que soit leur type.
+#    Un objet est "plateforme" s'il porte :
+#      - le label platform.example.com/managed=true, ou
+#      - le label kubernetes.io/bootstrapping=rbac-defaults (rôles intégrés à Kubernetes), ou
+#      - un nom en system:* / kubeadm:* (RBAC système), system-* (PriorityClasses système).
+#    Interdit aussi de poser ces labels sur ses propres objets (pas d'usurpation).
+# ---------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: admin-light-platform-objects
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["*"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      # "*" ne couvre pas les sous-ressources, or status et finalize permettent aussi
+      # de modifier les labels (donc de retirer le label plateforme).
+      resources: ["*", "*/status", "namespaces/finalize"]
+  matchConditions:
+  - name: candidate
+    expression: "'{{ .Values.groups.adminLight }}' in request.userInfo.groups || request.userInfo.username.startsWith('system:serviceaccount:')"
+  variables:
+  - name: platformNamespaces
+    expression: "params.data.namespaces.split(' ')"
+  - name: constrained
+    expression: >-
+      '{{ .Values.groups.adminLight }}' in request.userInfo.groups ||
+      (request.userInfo.username.startsWith('system:serviceaccount:') &&
+       !(request.userInfo.username.split(':')[2] in variables.platformNamespaces))
+  - name: oldIsPlatform
+    expression: >-
+      oldObject.metadata.?labels[?'{{ .Values.platformLabel }}'].orValue('') == 'true' ||
+      oldObject.metadata.?labels[?'kubernetes.io/bootstrapping'].orValue('') == 'rbac-defaults' ||
+      oldObject.metadata.name.startsWith('system:') ||
+      oldObject.metadata.name.startsWith('kubeadm:') ||
+      (request.resource.resource == 'priorityclasses' && oldObject.metadata.name.startsWith('system-'))
+  - name: newClaimsPlatform
+    expression: >-
+      object.metadata.?labels[?'{{ .Values.platformLabel }}'].orValue('') == 'true' ||
+      object.metadata.?labels[?'kubernetes.io/bootstrapping'].orValue('') == 'rbac-defaults' ||
+      object.metadata.?name.orValue('').startsWith('system:') ||
+      object.metadata.?name.orValue('').startsWith('kubeadm:')
+  validations:
+  - expression: "!variables.constrained || request.operation == 'CREATE' || !variables.oldIsPlatform"
+    messageExpression: "'[admin-light] ' + request.resource.resource + '/' + request.name + ' appartient à la plateforme ({{ .Values.groups.fullAdmin }})'"
+    reason: Forbidden
+  - expression: "!variables.constrained || request.operation == 'DELETE' || !variables.newClaimsPlatform"
+    message: "[admin-light] les labels/noms réservés à la plateforme ({{ .Values.platformLabel }}, kubernetes.io/bootstrapping, system:*, kubeadm:*) sont interdits"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: admin-light-platform-objects
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  policyName: admin-light-platform-objects
+  validationActions: [Deny]
+  paramRef:
+    name: admin-light-platform
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+---
+# ---------------------------------------------------------------------------
+# 6. Bindings : pas de binding vers cluster-admin ni vers les ClusterRoles système.
+#    (Le RBAC refuse déjà tout binding vers un rôle plus puissant que l'ADMIN_LIGHT ;
+#    cette policy rend le refus explicite et couvre les rôles système "standard".)
+#    Exception : system:auth-delegator, utilisé par beaucoup d'opérateurs à webhook.
+# ---------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: admin-light-bindings
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["rbac.authorization.k8s.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["clusterrolebindings", "rolebindings"]
+  matchConditions:
+  - name: candidate
+    expression: "'{{ .Values.groups.adminLight }}' in request.userInfo.groups || request.userInfo.username.startsWith('system:serviceaccount:')"
+  variables:
+  - name: platformNamespaces
+    expression: "params.data.namespaces.split(' ')"
+  - name: constrained
+    expression: >-
+      '{{ .Values.groups.adminLight }}' in request.userInfo.groups ||
+      (request.userInfo.username.startsWith('system:serviceaccount:') &&
+       !(request.userInfo.username.split(':')[2] in variables.platformNamespaces))
+  - name: role
+    expression: "object.roleRef.name"
+  validations:
+  - expression: >-
+      !variables.constrained || object.roleRef.kind != 'ClusterRole' ||
+      !(variables.role == 'cluster-admin' ||
+        ((variables.role.startsWith('system:') || variables.role.startsWith('kubeadm:')) &&
+         !(variables.role in ['system:auth-delegator'])))
+    messageExpression: "'[admin-light] binding vers la ClusterRole ' + variables.role + ' interdit (réservée à la plateforme)'"
+    reason: Forbidden
+  # admin/edit contiennent "impersonate serviceaccounts" : cluster-wide, ça permettrait
+  # d'usurper les ServiceAccounts de kube-system. Autorisés uniquement par RoleBinding.
+  - expression: >-
+      !variables.constrained || request.resource.resource != 'clusterrolebindings' ||
+      !(variables.role in ['admin', 'edit'])
+    messageExpression: "'[admin-light] la ClusterRole ' + variables.role + ' ne peut être bindée que par RoleBinding, dans ses namespaces'"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: admin-light-bindings
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  policyName: admin-light-bindings
+  validationActions: [Deny]
+  paramRef:
+    name: admin-light-platform
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+---
+# ---------------------------------------------------------------------------
+# 7. Webhooks des équipes produit : ne doivent pas pouvoir casser la plateforme.
+#    - chaque webhook exclut les namespaces plateforme via son namespaceSelector
+#      (label platform.example.com/managed, ou kubernetes.io/metadata.name NotIn <liste>) ;
+#    - un webhook qui peut intercepter des ressources cluster-scoped (scope != Namespaced)
+#      doit être en failurePolicy: Ignore (sinon sa panne bloque tout le cluster).
+# ---------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: admin-light-webhooks
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["admissionregistration.k8s.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["validatingwebhookconfigurations", "mutatingwebhookconfigurations"]
+  matchConditions:
+  - name: candidate
+    expression: "'{{ .Values.groups.adminLight }}' in request.userInfo.groups || request.userInfo.username.startsWith('system:serviceaccount:')"
+  variables:
+  - name: platformNamespaces
+    expression: "params.data.namespaces.split(' ')"
+  - name: constrained
+    expression: >-
+      '{{ .Values.groups.adminLight }}' in request.userInfo.groups ||
+      (request.userInfo.username.startsWith('system:serviceaccount:') &&
+       !(request.userInfo.username.split(':')[2] in variables.platformNamespaces))
+  - name: webhooks
+    expression: "object.?webhooks.orValue([])"
+  validations:
+  - expression: >-
+      !variables.constrained ||
+      variables.webhooks.all(w,
+        w.?namespaceSelector.?matchExpressions.orValue([]).exists(e,
+          (e.key == '{{ .Values.platformLabel }}' &&
+            (e.operator == 'DoesNotExist' || (e.operator == 'NotIn' && 'true' in e.?values.orValue([])))) ||
+          (e.key == 'kubernetes.io/metadata.name' && e.operator == 'NotIn' &&
+            variables.platformNamespaces.all(n, n in e.?values.orValue([])))))
+    message: >-
+      [admin-light] chaque webhook doit exclure les namespaces plateforme dans son namespaceSelector
+      (matchExpressions: {key: {{ .Values.platformLabel }}, operator: DoesNotExist})
+    reason: Forbidden
+  - expression: >-
+      !variables.constrained ||
+      variables.webhooks.all(w,
+        w.?failurePolicy.orValue('Fail') == 'Ignore' ||
+        w.?rules.orValue([]).all(r, r.?scope.orValue('*') == 'Namespaced'))
+    message: >-
+      [admin-light] un webhook qui intercepte des ressources cluster-scoped (rules[].scope absent, '*' ou 'Cluster')
+      doit être en failurePolicy: Ignore
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: admin-light-webhooks
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  policyName: admin-light-webhooks
+  validationActions: [Deny]
+  paramRef:
+    name: admin-light-platform
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+---
+# ---------------------------------------------------------------------------
+# 8. PriorityClasses : plafonnées (la plateforme se réserve [100 000 000 ; 1 000 000 000]),
+#    et pas de globalDefault (effet sur tout le cluster). Au-delà : digue (FULL_ADMIN).
+# ---------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: admin-light-priorityclasses
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["scheduling.k8s.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["priorityclasses"]
+  matchConditions:
+  - name: candidate
+    expression: "'{{ .Values.groups.adminLight }}' in request.userInfo.groups || request.userInfo.username.startsWith('system:serviceaccount:')"
+  variables:
+  - name: platformNamespaces
+    expression: "params.data.namespaces.split(' ')"
+  - name: constrained
+    expression: >-
+      '{{ .Values.groups.adminLight }}' in request.userInfo.groups ||
+      (request.userInfo.username.startsWith('system:serviceaccount:') &&
+       !(request.userInfo.username.split(':')[2] in variables.platformNamespaces))
+  validations:
+  - expression: "!variables.constrained || object.value < 100000000"
+    messageExpression: "'[admin-light] PriorityClass plafonnée à 99999999 (demandé : ' + string(object.value) + ')'"
+    reason: Forbidden
+  - expression: "!variables.constrained || !object.?globalDefault.orValue(false)"
+    message: "[admin-light] globalDefault: true est réservé à la plateforme"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: admin-light-priorityclasses
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  policyName: admin-light-priorityclasses
+  validationActions: [Deny]
+  paramRef:
+    name: admin-light-platform
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+---
+# ---------------------------------------------------------------------------
+# 9. Ressources interdites à l'ADMIN_LIGHT (réservées ou digues ouvertes par FULL_ADMIN) :
+#    - APIServices
+#    - politiques réseau cluster-wide et firewall des nœuds
+#    - API Priority and Fairness (pourrait étrangler les composants système)
+# ---------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: admin-light-forbidden-resources
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apiregistration.k8s.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["apiservices"]
+    - apiGroups: ["crd.projectcalico.org", "projectcalico.org"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["globalnetworkpolicies", "stagedglobalnetworkpolicies", "hostendpoints"]
+    - apiGroups: ["policy.networking.k8s.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["adminnetworkpolicies", "baselineadminnetworkpolicies", "clusternetworkpolicies"]
+    - apiGroups: ["flowcontrol.apiserver.k8s.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["flowschemas", "prioritylevelconfigurations"]
+  matchConditions:
+  - name: candidate
+    expression: "'{{ .Values.groups.adminLight }}' in request.userInfo.groups || request.userInfo.username.startsWith('system:serviceaccount:')"
+  variables:
+  - name: platformNamespaces
+    expression: "params.data.namespaces.split(' ')"
+  - name: constrained
+    expression: >-
+      '{{ .Values.groups.adminLight }}' in request.userInfo.groups ||
+      (request.userInfo.username.startsWith('system:serviceaccount:') &&
+       !(request.userInfo.username.split(':')[2] in variables.platformNamespaces))
+  validations:
+  - expression: "!variables.constrained"
+    messageExpression: "'[admin-light] ' + request.resource.group + '/' + request.resource.resource + ' est réservé à la plateforme (exception possible via {{ .Values.groups.fullAdmin }})'"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: admin-light-forbidden-resources
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  policyName: admin-light-forbidden-resources
+  validationActions: [Deny]
+  paramRef:
+    name: admin-light-platform
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+---
+# ---------------------------------------------------------------------------
+# 10. Nœuds : l'ADMIN_LIGHT peut cordon/uncordon/drain, poser ses labels, annotations
+#     et taints sur les workers. Il ne peut pas :
+#     - créer ou supprimer un nœud ;
+#     - toucher aux nœuds du control plane ;
+#     - modifier les labels/annotations/taints réservés (*kubernetes.io/*, *k8s.io/*, platform) ;
+#     - modifier le reste de la spec (providerID, podCIDR…).
+# ---------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: admin-light-nodes
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["nodes", "nodes/status"]   # status permet aussi de modifier les labels
+  matchConditions:
+  - name: candidate
+    expression: "'{{ .Values.groups.adminLight }}' in request.userInfo.groups || request.userInfo.username.startsWith('system:serviceaccount:')"
+  variables:
+  - name: platformNamespaces
+    expression: "params.data.namespaces.split(' ')"
+  - name: constrained
+    expression: >-
+      '{{ .Values.groups.adminLight }}' in request.userInfo.groups ||
+      (request.userInfo.username.startsWith('system:serviceaccount:') &&
+       !(request.userInfo.username.split(':')[2] in variables.platformNamespaces))
+  - name: reservedPrefixes
+    expression: "['kubernetes.io/', 'k8s.io/', '{{ splitList "/" .Values.platformLabel | first }}/']"
+  - name: oldLabels
+    expression: "oldObject.metadata.?labels.orValue({})"
+  - name: newLabels
+    expression: "object.metadata.?labels.orValue({})"
+  - name: oldAnnotations
+    expression: "oldObject.metadata.?annotations.orValue({})"
+  - name: newAnnotations
+    expression: "object.metadata.?annotations.orValue({})"
+  - name: oldReservedTaints
+    expression: "oldObject.spec.?taints.orValue([]).filter(t, variables.reservedPrefixes.exists(p, t.key.contains(p)))"
+  - name: newReservedTaints
+    expression: "object.spec.?taints.orValue([]).filter(t, variables.reservedPrefixes.exists(p, t.key.contains(p)))"
+  validations:
+  - expression: "!variables.constrained || request.operation == 'UPDATE'"
+    message: "[admin-light] la création et la suppression de nœuds sont réservées à la plateforme ({{ .Values.groups.fullAdmin }})"
+    reason: Forbidden
+  - expression: "!variables.constrained || !('node-role.kubernetes.io/control-plane' in variables.oldLabels)"
+    message: "[admin-light] les nœuds du control plane sont réservés à la plateforme ({{ .Values.groups.fullAdmin }})"
+    reason: Forbidden
+  - expression: >-
+      !variables.constrained ||
+      (variables.oldLabels.all(k, !variables.reservedPrefixes.exists(p, k.contains(p)) ||
+         (k in variables.newLabels && variables.newLabels[k] == variables.oldLabels[k])) &&
+       variables.newLabels.all(k, !variables.reservedPrefixes.exists(p, k.contains(p)) || k in variables.oldLabels))
+    message: "[admin-light] labels de nœud réservés (*kubernetes.io/*, *k8s.io/*, {{ splitList "/" .Values.platformLabel | first }}/*) non modifiables"
+    reason: Forbidden
+  - expression: >-
+      !variables.constrained ||
+      (variables.oldAnnotations.all(k, !variables.reservedPrefixes.exists(p, k.contains(p)) ||
+         (k in variables.newAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
+       variables.newAnnotations.all(k, !variables.reservedPrefixes.exists(p, k.contains(p)) || k in variables.oldAnnotations))
+    message: "[admin-light] annotations de nœud réservées (*kubernetes.io/*, *k8s.io/*, {{ splitList "/" .Values.platformLabel | first }}/*) non modifiables"
+    reason: Forbidden
+  - expression: >-
+      !variables.constrained ||
+      (variables.oldReservedTaints.all(t, variables.newReservedTaints.exists(u,
+         u.key == t.key && u.effect == t.effect && u.?value.orValue('') == t.?value.orValue(''))) &&
+       variables.newReservedTaints.all(t, variables.oldReservedTaints.exists(u,
+         u.key == t.key && u.effect == t.effect && u.?value.orValue('') == t.?value.orValue(''))))
+    message: "[admin-light] taints de nœud réservés (*kubernetes.io/*, *k8s.io/*, {{ splitList "/" .Values.platformLabel | first }}/*) non modifiables"
+    reason: Forbidden
+  - expression: >-
+      !variables.constrained ||
+      (object.spec.?providerID == oldObject.spec.?providerID &&
+       object.spec.?podCIDR == oldObject.spec.?podCIDR &&
+       object.spec.?podCIDRs == oldObject.spec.?podCIDRs)
+    message: "[admin-light] seuls spec.unschedulable et spec.taints sont modifiables sur un nœud"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: admin-light-nodes
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  policyName: admin-light-nodes
+  validationActions: [Deny]
+  paramRef:
+    name: admin-light-platform
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+---
+# ---------------------------------------------------------------------------
+# 11. PersistentVolumes : pas de hostPath ni de local.
+#     Sinon, PV hostPath + PVC = montage du disque du nœud dans un pod, ce qui contourne
+#     Pod Security (qui ne contrôle que les volumes hostPath déclarés dans le pod).
+#     Les provisioners plateforme (ex. local-path-provisioner) ne sont pas contraints.
+#     À revoir si Pod Security baseline n'est finalement pas appliqué (voir le
+#     « À TRANCHER » de policies-namespaces.yaml) : cette règle n'a de sens qu'avec lui.
+# ---------------------------------------------------------------------------
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: admin-light-persistentvolumes
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["persistentvolumes"]
+  matchConditions:
+  - name: candidate
+    expression: "'{{ .Values.groups.adminLight }}' in request.userInfo.groups || request.userInfo.username.startsWith('system:serviceaccount:')"
+  variables:
+  - name: platformNamespaces
+    expression: "params.data.namespaces.split(' ')"
+  - name: constrained
+    expression: >-
+      '{{ .Values.groups.adminLight }}' in request.userInfo.groups ||
+      (request.userInfo.username.startsWith('system:serviceaccount:') &&
+       !(request.userInfo.username.split(':')[2] in variables.platformNamespaces))
+  validations:
+  - expression: "!variables.constrained || (!has(object.spec.hostPath) && !has(object.spec.local))"
+    message: "[admin-light] PersistentVolume hostPath/local interdit (accès au disque du nœud) : exception possible via {{ .Values.groups.fullAdmin }}"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: admin-light-persistentvolumes
+  labels:
+    {{ .Values.platformLabel }}: "true"
+spec:
+  policyName: admin-light-persistentvolumes
+  validationActions: [Deny]
+  paramRef:
+    name: admin-light-platform
+    namespace: kube-system
+    parameterNotFoundAction: Deny
