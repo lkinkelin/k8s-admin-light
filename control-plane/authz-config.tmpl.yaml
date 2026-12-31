@@ -26,7 +26,7 @@ authorizers:
 # Inclut les listes/watch tous namespaces confondus (kubectl get secrets -A), qui renverraient
 # aussi les Secrets plateforme.
 # Les ServiceAccounts des opérateurs ne sont PAS visés : beaucoup d'opérateurs surveillent
-# les Secrets de tout le cluster (voir README.md, « Questions ouvertes »).
+# les Secrets de tout le cluster (voir README-FR.md, « Questions ouvertes »).
 - type: Webhook
   name: admin-light-platform-secrets
   webhook:
